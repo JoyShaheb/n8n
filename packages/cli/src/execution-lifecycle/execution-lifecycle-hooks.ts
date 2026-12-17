@@ -4,7 +4,6 @@ import {
 	type RedactableExecution,
 	ExecutionRedactionServiceProxy,
 } from '@n8n/backend-services';
-import { ExecutionsConfig } from '@n8n/config';
 import type { User } from '@n8n/db';
 import { ExecutionRepository, UserRepository } from '@n8n/db';
 import { LifecycleMetadata } from '@n8n/decorators';
@@ -37,7 +36,11 @@ import {
 import { ensureError } from '@n8n/utils/errors/ensure-error';
 
 import { executeErrorWorkflow } from './execute-error-workflow';
-import { assignDatabaseFilesToExecution, restoreBinaryDataId } from './restore-binary-data-id';
+import {
+	assignDatabaseFilesToExecution,
+	moveTriggerFilesToExecution,
+	restoreBinaryDataId,
+} from './restore-binary-data-id';
 import { saveExecutionProgress } from './save-execution-progress';
 import {
 	determineFinalExecutionStatus,
@@ -566,21 +569,6 @@ function hookFunctionsPush(
 	});
 }
 
-function hookFunctionsPreExecute(
-	hooks: ExecutionLifecycleHooks,
-	source?: IWorkflowExecutionDataProcess['source'],
-) {
-	if (!Container.get(ExecutionsConfig).preExecuteErrorCreatesExecution) {
-		return;
-	}
-
-	const externalHooks = Container.get(ExternalHooks);
-	const workflowContext = Container.get(WorkflowHookContextService);
-	hooks.addHandler('workflowExecuteBefore', async function (workflow) {
-		await externalHooks.run('workflow.preExecute', [workflow, this.mode, workflowContext, source]);
-	});
-}
-
 function hookFunctionsPostExecute(hooks: ExecutionLifecycleHooks) {
 	const externalHooks = Container.get(ExternalHooks);
 	const workflowContext = Container.get(WorkflowHookContextService);
@@ -646,6 +634,9 @@ async function duplicateBinaryDataToParent(
 	subWorkflowId: string,
 	binaryDataService: BinaryDataService,
 ) {
+	// A waiting subworkflow can read these items again after it resumes.
+	if (fullRunData.waitTill) return;
+
 	const grantedIds = fullRunData.data.binaryDataAccess;
 	const shouldDuplicate = async (binaryDataId: string) =>
 		grantedIds?.includes(binaryDataId) === true ||
@@ -665,6 +656,33 @@ async function duplicateBinaryDataToParent(
 		// Update the run data with the new binary data IDs
 		outputData.data.main = duplicatedData;
 	}
+}
+
+/**
+ * Moves the files that a webhook or trigger stored before the execution existed,
+ * at the start of the run, so that a sub-workflow gets their final ids.
+ */
+function hookFunctionsMoveTriggerFiles(hooks: ExecutionLifecycleHooks) {
+	hooks.addHandler('workflowExecuteStart', async function (_workflow, data) {
+		if (!(await moveTriggerFilesToExecution(data, this.executionId, this.mode))) return;
+
+		// A crash and retry reads the stack from the stored execution, so it must hold the new ids.
+		try {
+			await Container.get(ExecutionPersistence).updateExistingExecution(
+				this.executionId,
+				{ data },
+				// With the memory guard on, a stop leaves the row `error` and removes its run
+				// data. `requireNotCanceled` does not catch that status, so require `running`.
+				{ requireNotFinished: true, requireStatus: 'running' },
+			);
+		} catch (error) {
+			Container.get(Logger).error('Failed to save the execution after moving its trigger files', {
+				executionId: this.executionId,
+				workflowId: this.workflowData.id,
+				error: ensureError(error),
+			});
+		}
+	});
 }
 
 /**
@@ -702,9 +720,6 @@ function hookFunctionsSave(
 
 		await restoreBinaryDataId(fullRunData, this.executionId, this.mode);
 
-		// If this is a subworkflow execution, duplicate binary data to the parent's
-		// execution. This must happen before any potential deletion of this execution's
-		// data, and updates the binary data IDs in fullRunData to point to the parent location.
 		const parent = parentExecution ?? fullRunData.data.parentExecution;
 		if (parent) {
 			await duplicateBinaryDataToParent(
@@ -1037,7 +1052,6 @@ export function getLifecycleHooksForSubExecutions(
 	hookFunctionsSave(hooks, { saveSettings, parentExecution });
 	hookFunctionsSaveProgress(hooks, { saveSettings });
 	hookFunctionsStatistics(hooks);
-	hookFunctionsPreExecute(hooks);
 	hookFunctionsPostExecute(hooks);
 	Container.get(ModulesHooksRegistry).addHooks(hooks);
 	return hooks;
@@ -1049,7 +1063,9 @@ export function getLifecycleHooksForSubExecutions(
  * execution and carry no transient top-level fields, so fall back to the copy
  * kept in `manualData`.
  */
-function resolveSuppressErrorWorkflow(data: IWorkflowExecutionDataProcess): boolean | undefined {
+export function resolveSuppressErrorWorkflow(
+	data: IWorkflowExecutionDataProcess,
+): boolean | undefined {
 	return data.suppressErrorWorkflow ?? data.executionData?.manualData?.suppressErrorWorkflow;
 }
 
@@ -1095,10 +1111,10 @@ export function getLifecycleHooksForScalingWorker(
 	};
 	hookFunctionsNodeEvents(hooks);
 	hookFunctionsFinalizeExecutionStatus(hooks);
+	hookFunctionsMoveTriggerFiles(hooks);
 	hookFunctionsSaveWorker(hooks, optionalParameters);
 	hookFunctionsSaveProgress(hooks, optionalParameters);
 	hookFunctionsStatistics(hooks, source);
-	hookFunctionsPreExecute(hooks, source);
 	hookFunctionsPostExecute(hooks);
 
 	if (executionMode === 'manual' && Container.get(InstanceSettings).isWorker) {
@@ -1113,6 +1129,23 @@ export function getLifecycleHooksForScalingWorker(
 	return hooks;
 }
 
+export function addScalingMainWorkflowEventHooks(
+	hooks: ExecutionLifecycleHooks,
+	data: IWorkflowExecutionDataProcess,
+) {
+	// Read the marker here: the run that main gets back from a worker can be a slim summary without it.
+	hookFunctionsWorkflowEvents(
+		hooks,
+		data.userId,
+		data.projectId,
+		data.projectName,
+		data.source,
+		data.telemetryMetadata,
+		data.executionData?.parentAgentRun,
+		data.executionData?.startData?.triggerNodeType,
+	);
+}
+
 /**
  * Returns ExecutionLifecycleHooks instance for main process in scaling mode.
  */
@@ -1120,17 +1153,7 @@ export function getLifecycleHooksForScalingMain(
 	data: IWorkflowExecutionDataProcess,
 	executionId: string,
 ): ExecutionLifecycleHooks {
-	const {
-		pushRef,
-		retryOf,
-		executionMode,
-		workflowData,
-		userId,
-		projectId,
-		projectName,
-		source,
-		telemetryMetadata,
-	} = data;
+	const { pushRef, retryOf, executionMode, workflowData, source } = data;
 	const hooks = new ExecutionLifecycleHooks(
 		executionMode,
 		executionId,
@@ -1143,19 +1166,8 @@ export function getLifecycleHooksForScalingMain(
 	const executionPersistence = Container.get(ExecutionPersistence);
 	const unsavedManualExecutionService = Container.get(UnsavedManualExecutionService);
 
-	// Read the marker here: the run that main gets back from a worker can be a slim summary without it.
-	hookFunctionsWorkflowEvents(
-		hooks,
-		userId,
-		projectId,
-		projectName,
-		source,
-		telemetryMetadata,
-		data.executionData?.parentAgentRun,
-		data.executionData?.startData?.triggerNodeType,
-	);
+	addScalingMainWorkflowEventHooks(hooks, data);
 	hookFunctionsSaveProgress(hooks, optionalParameters);
-	hookFunctionsPreExecute(hooks, source);
 	hookFunctionsPostExecute(hooks);
 	hookFunctionsFinalizeExecutionStatus(hooks);
 
@@ -1277,11 +1289,11 @@ export function getLifecycleHooksForRegularMain(
 	);
 	hookFunctionsNodeEvents(hooks);
 	hookFunctionsFinalizeExecutionStatus(hooks);
+	hookFunctionsMoveTriggerFiles(hooks);
 	hookFunctionsSave(hooks, optionalParameters);
 	hookFunctionsPush(hooks, optionalParameters, source);
 	hookFunctionsSaveProgress(hooks, optionalParameters);
 	hookFunctionsStatistics(hooks, source);
-	hookFunctionsPreExecute(hooks, source);
 	hookFunctionsPostExecute(hooks);
 	Container.get(ModulesHooksRegistry).addHooks(
 		hooks,

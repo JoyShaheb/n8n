@@ -203,6 +203,7 @@ export function useAgentActivityItems(options: {
 
 	function toolStepMetadata(tc: ToolCall): string[] {
 		if (isCanceledToolCall(tc)) return [i18n.baseText('agentSessions.status.cancelled')];
+		if (tc.inputRejected) return [i18n.baseText('agents.chat.toolStep.inputRejected')];
 
 		if (isDelegateSubAgentTool(tc.tool)) {
 			return [
@@ -354,6 +355,8 @@ export function useAgentActivityItems(options: {
 			if (dismissedToolCallIds.has(toolCall.toolCallId)) continue;
 			if (isCanceledToolCall(toolCall)) continue;
 			if (toolCall.state !== TOOL_CALL_STATE.ERROR) continue;
+			/** A test run blocked the call on purpose, so there is nothing to fix. */
+			if (toolCall.simulation?.route === 'blocked') continue;
 			if (isRecoverablePlanError(toolCall)) continue;
 			/** The assistant cannot lift a policy. */
 			if (toolStepRefusal(toolCall)) continue;

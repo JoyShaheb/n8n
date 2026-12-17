@@ -4,6 +4,20 @@ import { z } from 'zod';
 export const AGENT_SAFE_TESTING_FLAG = '140_agent_safe_testing';
 
 /**
+ * Per-user PostHog flag: which simulator a new test chat uses. Variants are the values of
+ * `testChatSimulatorSchema`. The optional payload `{ "providers": ["slack"] }` limits the AI Gym
+ * to these providers. Without a payload, the AI Gym serves all its built-in providers.
+ */
+export const AGENT_TEST_CHAT_SIMULATOR_FLAG = 'agent_test_chat_simulator';
+
+/**
+ * The simulator of a test chat. `llm-mock` invents each tool reply with an LLM. `gym` serves it
+ * from the AI Gym, so a later read sees an earlier write. A test chat keeps its simulator.
+ */
+export const testChatSimulatorSchema = z.enum(['llm-mock', 'gym']);
+export type TestChatSimulator = z.infer<typeof testChatSimulatorSchema>;
+
+/**
  * How a preview chat runs, chosen when it starts. `test` sends every tool call to a
  * simulation; `live` runs the draft against real services, as before safe testing.
  * Live is the default until the panel can show test runs.
@@ -129,3 +143,37 @@ export type ToolTestability = ToolTestCapability['testability'];
 export interface AgentTestRunToolsResponse {
 	tools: ToolTestCapability[];
 }
+
+export interface AgentTestRunResetResponse {
+	reset: boolean;
+}
+
+/** The most held write actions a test chat keeps, and so the most one commit can replay. */
+export const AGENT_TEST_RUN_MAX_HELD_ACTIONS = 500;
+
+/** Request body to replay held write actions from a test run against real services. */
+export const agentTestRunCommitRequestSchema = z.object({
+	testChatId: z.string().min(1),
+	executionId: z.string().min(1).optional(),
+	/** Non-empty list of held tool call IDs to replay in order. */
+	actionIds: z.array(z.string().min(1)).min(1).max(AGENT_TEST_RUN_MAX_HELD_ACTIONS),
+});
+export type AgentTestRunCommitRequest = z.infer<typeof agentTestRunCommitRequestSchema>;
+
+/** Outcome of one held action replay. */
+export const agentTestRunCommitActionStatusSchema = z.enum(['done', 'failed', 'already_committed']);
+export type AgentTestRunCommitActionStatus = z.infer<typeof agentTestRunCommitActionStatusSchema>;
+
+export const agentTestRunCommitActionResultSchema = z.object({
+	actionId: z.string(),
+	toolName: z.string(),
+	status: agentTestRunCommitActionStatusSchema,
+	error: z.string().optional(),
+});
+export type AgentTestRunCommitActionResult = z.infer<typeof agentTestRunCommitActionResultSchema>;
+
+export const agentTestRunCommitResponseSchema = z.object({
+	committedAt: z.string(),
+	results: z.array(agentTestRunCommitActionResultSchema),
+});
+export type AgentTestRunCommitResponse = z.infer<typeof agentTestRunCommitResponseSchema>;
